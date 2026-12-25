@@ -13,7 +13,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddBox
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Layers
-import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -38,6 +38,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import com.pocketspace.app.BuildConfig
 import com.pocketspace.app.core.aus.openExternalHttpsUrl
 import com.pocketspace.app.model.SpaceFileEntry
+import com.pocketspace.app.ui.components.AboutAethryonDialog
 import com.pocketspace.app.ui.components.FeedbackDialog
 import com.pocketspace.app.ui.components.WelcomeGetStartedDialog
 import com.pocketspace.app.ui.screens.IsolationScreen
@@ -45,6 +46,7 @@ import com.pocketspace.app.ui.screens.PlayStoreScreen
 import com.pocketspace.app.ui.screens.SpaceFilesScreen
 import com.pocketspace.app.ui.screens.SpaceHomeScreen
 import com.pocketspace.app.ui.screens.SpacesScreen
+import com.pocketspace.app.ui.theme.AppThemeMode
 import com.pocketspace.app.ui.viewmodel.SpaceRoute
 import com.pocketspace.app.ui.viewmodel.SpaceViewModel
 import kotlinx.coroutines.launch
@@ -58,8 +60,14 @@ private val MAIN_TABS = listOf(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun PocketSpaceApp(viewModel: SpaceViewModel) {
+fun PocketSpaceApp(
+    viewModel: SpaceViewModel,
+    onThemeModeChange: (AppThemeMode) -> Unit = {}
+) {
     val state by viewModel.uiState.collectAsState()
+    LaunchedEffect(state.themeMode) {
+        onThemeModeChange(state.themeMode)
+    }
     val snackbarHostState = remember { SnackbarHostState() }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -210,8 +218,8 @@ fun PocketSpaceApp(viewModel: SpaceViewModel) {
                             viewModel.navigate(SpaceRoute.ISOLATION)
                             scope.launch { pagerState.animateScrollToPage(3) }
                         },
-                        icon = { Icon(Icons.Rounded.Shield, contentDescription = null) },
-                        label = { Text("Isolation") }
+                        icon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                        label = { Text("Settings") }
                     )
                 }
             }
@@ -275,6 +283,7 @@ fun PocketSpaceApp(viewModel: SpaceViewModel) {
                             onOpenSpaces = { viewModel.navigate(SpaceRoute.SPACES) },
                             onOpenSupport = openSupport,
                             onOpenFeedback = viewModel::openFeedbackDialog,
+                            onOpenAbout = viewModel::openAboutDialog,
                             onLaunchApp = { viewModel.launchApp(it.packageId) },
                             onUninstallApp = { viewModel.uninstallApp(it.packageId) }
                         )
@@ -316,9 +325,11 @@ fun PocketSpaceApp(viewModel: SpaceViewModel) {
 
                         SpaceRoute.ISOLATION -> IsolationScreen(
                             space = state.activeSpace,
+                            engineLinked = state.engineLinked,
                             hasAllFilesAccess = state.hasAllFilesAccess,
+                            themeMode = state.themeMode,
                             versionName = BuildConfig.VERSION_NAME,
-                            versionCode = BuildConfig.VERSION_CODE,
+                            onSelectTheme = viewModel::setThemeMode,
                             onRequestStorageAccess = requestStorageAccess,
                             onUpdateIsolation = viewModel::updateIsolation,
                             onClearCache = viewModel::clearActiveSpaceCache,
@@ -339,8 +350,7 @@ fun PocketSpaceApp(viewModel: SpaceViewModel) {
                                     android.os.Process.killProcess(android.os.Process.myPid())
                                 }
                             },
-                            onGetInTouch = openGetInTouch,
-                            onSupport = openSupport,
+                            onOpenAbout = viewModel::openAboutDialog,
                             onOpenFeedback = viewModel::openFeedbackDialog
                         )
 
@@ -355,6 +365,16 @@ fun PocketSpaceApp(viewModel: SpaceViewModel) {
         WelcomeGetStartedDialog(
             versionName = BuildConfig.VERSION_NAME,
             onGetStarted = viewModel::completeWelcome
+        )
+    }
+
+    if (state.aboutDialogVisible) {
+        AboutAethryonDialog(
+            versionName = BuildConfig.VERSION_NAME,
+            versionCode = BuildConfig.VERSION_CODE,
+            onDismiss = viewModel::dismissAboutDialog,
+            onGetInTouch = openGetInTouch,
+            onSupport = openSupport
         )
     }
 

@@ -33,7 +33,7 @@ object SpaceCatalog {
             purpose = "Isolated virtual container",
             googleAccount = null,
             storageQuotaGb = 16,
-            accentHex = 0xFF057A55,
+            accentHex = 0xFF1D4ED8,
             isolation = IsolationConfig(
                 virtualRegion = "Bangladesh (BD)",
                 deviceModel = "Pixel 9 Pro",

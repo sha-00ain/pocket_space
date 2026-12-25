@@ -122,7 +122,7 @@ object SpaceJsonCodec {
                     dataMb = a.optInt("dataMb", 0),
                     cacheMb = a.optInt("cacheMb", 0),
                     source = source,
-                    accentHex = a.optLong("accentHex", 0xFF057A55),
+                    accentHex = a.optLong("accentHex", 0xFF1D4ED8),
                     apkPath = if (a.isNull("apkPath")) null else a.optString("apkPath"),
                     cameraAllowed = a.optBoolean("cameraAllowed", false),
                     micAllowed = a.optBoolean("micAllowed", false),
@@ -141,7 +141,7 @@ object SpaceJsonCodec {
             purpose = obj.optString("purpose", "Standalone virtual space"),
             googleAccount = if (obj.isNull("googleAccount")) null else obj.optString("googleAccount"),
             storageQuotaGb = obj.optInt("storageQuotaGb", 16),
-            accentHex = obj.optLong("accentHex", 0xFF057A55),
+            accentHex = obj.optLong("accentHex", 0xFF1D4ED8),
             isolation = isolation,
             installedApps = apps
         )

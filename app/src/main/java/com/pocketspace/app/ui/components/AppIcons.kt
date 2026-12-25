@@ -130,13 +130,13 @@ private fun drawableToBitmap(drawable: Drawable, targetSizePx: Int): Bitmap {
 
 private fun fallbackColorFor(key: String): Color {
     val palette = listOf(
-        Color(0xFF057A55),
-        Color(0xFF0369A1),
-        Color(0xFF0F766E),
         Color(0xFF1D4ED8),
+        Color(0xFF0369A1),
+        Color(0xFF1E3A8A),
         Color(0xFF4338CA),
-        Color(0xFFB45309),
-        Color(0xFF334155)
+        Color(0xFF334155),
+        Color(0xFF0F172A),
+        Color(0xFF475569)
     )
     val idx = (key.hashCode() and 0x7FFFFFFF) % palette.size
     return palette[idx]
@@ -145,11 +145,11 @@ private fun fallbackColorFor(key: String): Color {
 @Composable
 fun SystemTileIcon(kind: String, size: Dp = 48.dp) {
     val (bg, icon) = when (kind) {
-        "install" -> Color(0xFF057A55) to Icons.Rounded.Add
-        "files" -> Color(0xFF0F766E) to Icons.Rounded.FolderOpen
-        "browser" -> Color(0xFF0369A1) to Icons.Rounded.Language
+        "install" -> Color(0xFF1D4ED8) to Icons.Rounded.Add
+        "files" -> Color(0xFF0369A1) to Icons.Rounded.FolderOpen
+        "browser" -> Color(0xFF4338CA) to Icons.Rounded.Language
         "settings" -> Color(0xFF334155) to Icons.Rounded.Settings
-        else -> Color(0xFF057A55) to Icons.Rounded.Apps
+        else -> Color(0xFF1D4ED8) to Icons.Rounded.Apps
     }
     Box(
         modifier = Modifier

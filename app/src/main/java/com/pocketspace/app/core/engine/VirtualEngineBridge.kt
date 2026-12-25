@@ -307,7 +307,7 @@ object BlackBoxVirtualEngine {
                     dataMb = 0,
                     cacheMb = 0,
                     source = source,
-                    accentHex = 0xFF057A55,
+                    accentHex = 0xFF1D4ED8,
                     apkPath = apkFile?.absolutePath
                 )
             )

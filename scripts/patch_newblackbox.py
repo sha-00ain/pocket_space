@@ -1575,7 +1575,7 @@ def patch_fake_gms_signatures(engine_dir: Path) -> int:
             }}
             return info;
         }} catch (Throwable ignored) {{
-            return result;
+            return origInfo;
         }} finally {{
             _psInGmsFix.set(Boolean.FALSE);
         }}

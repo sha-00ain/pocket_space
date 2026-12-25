@@ -303,7 +303,7 @@ class SpaceStorageManager(private val context: Context) {
             dataMb = 2,
             cacheMb = 0,
             source = AppSource.SIDELOAD_APK,
-            accentHex = 0xFF0F766E,
+            accentHex = 0xFF1D4ED8,
             apkPath = destFile.absolutePath
         )
     }

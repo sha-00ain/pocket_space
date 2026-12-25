@@ -3,8 +3,11 @@ package com.pocketspace.app
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.res.Configuration
+import android.graphics.Color as AndroidColor
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +29,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.pocketspace.app.core.engine.BlackBoxVirtualEngine
 import com.pocketspace.app.ui.PocketSpaceApp
+import com.pocketspace.app.ui.theme.AppThemeMode
 import com.pocketspace.app.ui.theme.PocketSpaceTheme
 import com.pocketspace.app.ui.viewmodel.SpaceViewModel
 import java.io.File
@@ -52,9 +57,34 @@ class MainActivity : ComponentActivity() {
         val initError = BlackBoxVirtualEngine.initError
 
         val initialDiagnostic = safeModeDiagnostic ?: previousCrash ?: initError
+        val prefs = getSharedPreferences("pocketspace_prefs", Context.MODE_PRIVATE)
+        val systemIsDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val initialThemeMode = AppThemeMode.fromStorage(
+            raw = prefs.getString(SpaceViewModel.KEY_THEME_MODE, null),
+            systemIsDark = systemIsDark
+        )
 
         setContent {
-            PocketSpaceTheme {
+            var themeMode by remember { mutableStateOf(initialThemeMode) }
+            val isDark = themeMode == AppThemeMode.DARK
+
+            SideEffect {
+                enableEdgeToEdge(
+                    statusBarStyle = if (isDark) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    },
+                    navigationBarStyle = if (isDark) {
+                        SystemBarStyle.dark(AndroidColor.TRANSPARENT)
+                    } else {
+                        SystemBarStyle.light(AndroidColor.TRANSPARENT, AndroidColor.TRANSPARENT)
+                    }
+                )
+            }
+
+            PocketSpaceTheme(darkTheme = isDark) {
                 var diagnostic by remember { mutableStateOf(initialDiagnostic) }
 
                 LaunchedEffect(Unit) {
@@ -86,7 +116,10 @@ class MainActivity : ComponentActivity() {
                     )
                 } else {
                     val spaceViewModel: SpaceViewModel = viewModel()
-                    PocketSpaceApp(viewModel = spaceViewModel)
+                    PocketSpaceApp(
+                        viewModel = spaceViewModel,
+                        onThemeModeChange = { themeMode = it }
+                    )
                 }
             }
         }

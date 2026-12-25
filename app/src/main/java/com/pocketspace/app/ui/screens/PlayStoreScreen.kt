@@ -53,7 +53,7 @@ import com.pocketspace.app.ui.components.PackageAppIcon
  * Real App Installer & Cloner for PocketSpace.
  * Zero hardcoded fake catalog apps or fake progress bars:
  *  - Clone tab: lists real phone apps with real icons and clones via BlackBoxCore.installPackageAsUser(pkg, userId).
- *  - microG & Store tab: downloads real open-source microG (GitHub) & Aurora Store (F-Droid) APKs,
+ *  - Stores tab: downloads real open-source microG (GitHub), Aurora Store & F-Droid APKs,
  *    or installs host Play Store/GMS via BlackBoxCore.installGms(userId).
  *  - APK File tab: sideloads real local .apk files directly into this virtual space.
  */
@@ -142,6 +142,22 @@ fun PlayStoreScreen(
             }
         }
 
+        if (!engineLinked) {
+            Spacer(Modifier.height(8.dp))
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.error.copy(alpha = 0.1f))
+            ) {
+                Text(
+                    text = "PocketSpace Core inactive — Clone and Install buttons are disabled until the virtual engine initializes. Open Settings → Virtual Engine → Restart Engine, or ensure this APK was built with Bcore.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        }
+
         if (busyTaskLabel != null) {
             Spacer(Modifier.height(8.dp))
             Card(
@@ -187,17 +203,17 @@ fun PlayStoreScreen(
                     activeTab = 0
                     onRefreshHostApps()
                 },
-                text = { Text("Clone (${hostApps.size})") }
+                text = { Text("Clone (${hostApps.size})", maxLines = 1, softWrap = false) }
             )
             Tab(
                 selected = activeTab == 1,
                 onClick = { activeTab = 1 },
-                text = { Text("microG & Store") }
+                text = { Text("Stores", maxLines = 1, softWrap = false) }
             )
             Tab(
                 selected = activeTab == 2,
                 onClick = { activeTab = 2 },
-                text = { Text("APK File") }
+                text = { Text("APK File", maxLines = 1, softWrap = false) }
             )
         }
 

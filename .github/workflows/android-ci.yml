@@ -39,7 +39,6 @@ jobs:
 
       - name: Fetch & Build NewBlackbox Bcore AAR
         id: build_bcore
-        continue-on-error: true
         run: |
           chmod +x scripts/fetch_engine.sh
           bash scripts/fetch_engine.sh
@@ -61,7 +60,7 @@ jobs:
           echo "--- BlackBoxCore.doCreate() ---"
           grep -n -A 45 'void doCreate' Bcore/src/main/java/top/niunaijun/blackbox/BlackBoxCore.java || true
           mkdir -p ../../app/libs
-          cp Bcore/build/outputs/aar/*.aar ../../app/libs/ || true
+          cp Bcore/build/outputs/aar/*.aar ../../app/libs/
           cp black-reflection/build/libs/*.jar ../../app/libs/ || true
           ls -lh ../../app/libs/
 
@@ -70,7 +69,8 @@ jobs:
           if ls app/libs/*.aar >/dev/null 2>&1; then
             echo "SUCCESS: Compiled NewBlackbox Bcore AAR linked into app/libs/!"
           else
-            echo "NOTICE: Bcore AAR was not produced in this run; proceeding with PocketSpace standalone build."
+            echo "ERROR: Bcore AAR was not produced; refusing to build an engine-less APK." >&2
+            exit 1
           fi
 
       - name: Set up Gradle 8.9

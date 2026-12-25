@@ -3,6 +3,7 @@ package com.pocketspace.app.ui.viewmodel
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -27,6 +28,7 @@ import com.pocketspace.app.model.InstalledApp
 import com.pocketspace.app.model.IsolationConfig
 import com.pocketspace.app.model.SpaceFileEntry
 import com.pocketspace.app.model.VirtualSpace
+import com.pocketspace.app.ui.theme.AppThemeMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,7 +76,9 @@ data class SpaceUiState(
     val feedbackSubmitting: Boolean = false,
     val feedbackStatusMessage: String? = null,
     val feedbackIsError: Boolean = false,
-    val feedbackSubmittedSuccess: Boolean = false
+    val feedbackSubmittedSuccess: Boolean = false,
+    val themeMode: AppThemeMode = AppThemeMode.DARK,
+    val aboutDialogVisible: Boolean = false
 ) {
     val activeSpace: VirtualSpace
         get() = spaces.firstOrNull { it.id == activeSpaceId }
@@ -114,6 +118,12 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
         val initialSpaces = repository.loadSpaces().map { it.copy(installedApps = emptyList()) }
         initialSpaces.forEach { storageManager.ensureSpaceDirectories(it.id) }
         val firstSpace = initialSpaces.first()
+        val systemIsDark = (application.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        val initialThemeMode = AppThemeMode.fromStorage(
+            raw = prefs.getString(KEY_THEME_MODE, null),
+            systemIsDark = systemIsDark
+        )
         _uiState.value = SpaceUiState(
             spaces = initialSpaces,
             activeSpaceId = firstSpace.id,
@@ -121,11 +131,25 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             hasAllFilesAccess = storageManager.hasAllFilesAccess(),
             spaceFiles = storageManager.listSpaceFiles(firstSpace.id, firstSpace.userId),
             showWelcomeDialog = welcomeStateStore.shouldShowWelcome(),
-            centralLinks = ausLinksClient.current()
+            centralLinks = ausLinksClient.current(),
+            themeMode = initialThemeMode
         )
         syncActiveSpaceApps(force = true)
         refreshHostApps()
         refreshCentralLinksIfDue()
+    }
+
+    fun setThemeMode(mode: AppThemeMode) {
+        prefs.edit().putString(KEY_THEME_MODE, mode.storageKey).apply()
+        _uiState.update { it.copy(themeMode = mode) }
+    }
+
+    fun openAboutDialog() {
+        _uiState.update { it.copy(aboutDialogVisible = true) }
+    }
+
+    fun dismissAboutDialog() {
+        _uiState.update { it.copy(aboutDialogVisible = false) }
     }
 
     fun completeWelcome() {
@@ -407,7 +431,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
             purpose = purpose.trim().ifEmpty { "Isolated container for apps & files" },
             googleAccount = profileLabel?.trim()?.takeIf { it.isNotEmpty() },
             storageQuotaGb = quotaGb,
-            accentHex = 0xFF057A55,
+            accentHex = 0xFF1D4ED8,
             isolation = IsolationConfig(),
             installedApps = emptyList()
         )
@@ -843,7 +867,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                     BlackBoxVirtualEngine.launchApp(packageId, space.userId, context)
                 }
             } ?: EngineResult.Failure(
-                "Engine did not respond while opening $packageId. Open Isolation → Restart Engine to reset it."
+                "Engine did not respond while opening $packageId. Open Settings → Virtual Engine → Restart Engine to reset it."
             )
             if (result is EngineResult.Failure || result is EngineResult.Unavailable) {
                 showMessage(resultMessage(result))
@@ -947,6 +971,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
     )
 
     companion object {
+        const val KEY_THEME_MODE = "app_theme_mode"
         private const val KEY_SPACES = "virtual_spaces_json"
         private const val KEY_SCHEMA_VERSION = "schema_version"
         private const val CURRENT_SCHEMA_VERSION = 4

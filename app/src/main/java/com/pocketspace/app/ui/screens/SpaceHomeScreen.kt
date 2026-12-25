@@ -1,8 +1,10 @@
 package com.pocketspace.app.ui.screens
 
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -22,6 +24,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -43,6 +46,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -69,6 +73,7 @@ fun SpaceHomeScreen(
     onOpenSpaces: () -> Unit,
     onOpenSupport: () -> Unit,
     onOpenFeedback: () -> Unit,
+    onOpenAbout: () -> Unit,
     onLaunchApp: (InstalledApp) -> Unit,
     onUninstallApp: (InstalledApp) -> Unit
 ) {
@@ -188,7 +193,20 @@ fun SpaceHomeScreen(
                             }
                         )
                         DropdownMenuItem(
-                            text = { Text("About & Settings") },
+                            text = { Text("Settings") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Settings,
+                                    contentDescription = null
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenIsolation()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("About") },
                             leadingIcon = {
                                 Icon(
                                     imageVector = Icons.Rounded.Info,
@@ -197,7 +215,7 @@ fun SpaceHomeScreen(
                             },
                             onClick = {
                                 menuExpanded = false
-                                onOpenIsolation()
+                                onOpenAbout()
                             }
                         )
                     }
@@ -210,11 +228,16 @@ fun SpaceHomeScreen(
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(20.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primary)
+            colors = CardDefaults.cardColors(containerColor = Color.Transparent)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color(0xFF0F2957), Color(0xFF1D4ED8))
+                        )
+                    )
                     .padding(18.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
@@ -236,7 +259,7 @@ fun SpaceHomeScreen(
                     Text(
                         text = if (engineLinked) "PocketSpace Core active" else "PocketSpace Core inactive",
                         style = MaterialTheme.typography.labelSmall,
-                        color = if (engineLinked) Color(0xFFA7F3D0) else Color(0xFFFDE68A)
+                        color = if (engineLinked) Color(0xFFBFDBFE) else Color(0xFFFDE68A)
                     )
                 }
                 Button(
