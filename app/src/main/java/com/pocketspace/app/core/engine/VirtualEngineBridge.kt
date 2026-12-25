@@ -31,6 +31,7 @@ object BlackBoxVirtualEngine {
     private var attached = false
 
     private val ensuredUsers = mutableSetOf<Int>()
+    private val lastLaunchAttemptMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     private val hiddenSystemStubPackages = setOf(
         "com.google.android.gsf",
@@ -583,6 +584,14 @@ object BlackBoxVirtualEngine {
     fun launchApp(packageName: String, userId: Int, context: Context? = null): EngineResult {
         val core = coreInstance()
             ?: return EngineResult.Unavailable(unavailableMessage("Cannot launch isolated app."))
+        val launchKey = "$userId:$packageName"
+        val nowMs = System.currentTimeMillis()
+        val prevMs = lastLaunchAttemptMs[launchKey] ?: 0L
+        if (nowMs - prevMs in 1L..1199L) {
+            return EngineResult.Success("Opening inside Space #$userId")
+        }
+        lastLaunchAttemptMs[launchKey] = nowMs
+
         return runCatching {
             val launched = core.javaClass.getMethod(
                 "launchApk",
@@ -596,11 +605,14 @@ object BlackBoxVirtualEngine {
             val installed = isInstalled(packageName, userId)
             Log.w(TAG, "launchApk($packageName, user=$userId) returned false (installed=$installed); trying explicit launcher fallback")
 
-            // Fallback 1: BPackageManager.getLaunchIntentForPackage -> core.startActivity
+            // Fallback 1: BPackageManager.getLaunchIntentForPackage -> direct or core.startActivity
             val bLaunchIntent = resolveVirtualLaunchIntent(core, packageName, userId)
             if (bLaunchIntent != null) {
+                if (bLaunchIntent.`package`.isNullOrBlank()) {
+                    bLaunchIntent.setPackage(packageName)
+                }
                 bLaunchIntent.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                if (startVirtualActivity(core, bLaunchIntent, userId)) {
+                if (startVirtualActivity(core, bLaunchIntent, userId, tryDirectFirst = true)) {
                     Log.i(TAG, "launchApp fallback #1 (BPackageManager launch intent) succeeded for $packageName")
                     return@runCatching EngineResult.Success("Opening inside Space #$userId")
                 }
@@ -645,16 +657,18 @@ object BlackBoxVirtualEngine {
                 for (comp in candidates) {
                     val explicit = android.content.Intent(android.content.Intent.ACTION_MAIN)
                         .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                        .setPackage(packageName)
                         .setComponent(comp)
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    if (startVirtualActivity(core, explicit, userId)) {
+                    if (startVirtualActivity(core, explicit, userId, tryDirectFirst = true)) {
                         Log.i(TAG, "launchApp fallback #2 (host component ${comp.flattenToShortString()}) succeeded for $packageName")
                         return@runCatching EngineResult.Success("Opening inside Space #$userId")
                     }
                     val bareExplicit = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                        .setPackage(packageName)
                         .setComponent(comp)
                         .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                    if (startVirtualActivity(core, bareExplicit, userId)) {
+                    if (startVirtualActivity(core, bareExplicit, userId, tryDirectFirst = true)) {
                         Log.i(TAG, "launchApp fallback #2b (bare component ${comp.flattenToShortString()}) succeeded for $packageName")
                         return@runCatching EngineResult.Success("Opening inside Space #$userId")
                     }
@@ -666,14 +680,16 @@ object BlackBoxVirtualEngine {
             if (vComp != null) {
                 val explicit = android.content.Intent(android.content.Intent.ACTION_MAIN)
                     .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                    .setPackage(packageName)
                     .setComponent(vComp)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                if (startVirtualActivity(core, explicit, userId)) {
+                if (startVirtualActivity(core, explicit, userId, tryDirectFirst = true)) {
                     Log.i(TAG, "launchApp fallback #3 (virtual activity ${vComp.flattenToShortString()}) succeeded for $packageName")
                     return@runCatching EngineResult.Success("Opening inside Space #$userId")
                 }
             }
 
+            lastLaunchAttemptMs.remove(launchKey)
             EngineResult.Failure(
                 if (installed) {
                     "Could not launch $packageName inside Space #$userId (no launchable activity found)"
@@ -682,6 +698,7 @@ object BlackBoxVirtualEngine {
                 }
             )
         }.getOrElse {
+            lastLaunchAttemptMs.remove(launchKey)
             Log.e(TAG, "launchApp($packageName, user=$userId) error", it)
             EngineResult.Failure("Launch error: ${unwrapCauseMessage(it)}")
         }
@@ -728,8 +745,27 @@ object BlackBoxVirtualEngine {
         }.getOrNull()
     }
 
-    private fun startVirtualActivity(core: Any, intent: android.content.Intent, userId: Int): Boolean {
-        val started = runCatching {
+    private fun startVirtualActivity(
+        core: Any,
+        intent: android.content.Intent,
+        userId: Int,
+        tryDirectFirst: Boolean = false
+    ): Boolean {
+        fun tryBActivityManager(): Boolean = runCatching {
+            val bamCls = Class.forName("top.niunaijun.blackbox.fake.frameworks.BActivityManager")
+            val bam = bamCls.getMethod("get").invoke(null) ?: return@runCatching false
+            val res = bamCls.getMethod(
+                "startActivity",
+                android.content.Intent::class.java,
+                Int::class.javaPrimitiveType
+            ).invoke(bam, intent, userId)
+            if (res is Int && res < 0) false else true
+        }.getOrElse { err ->
+            Log.w(TAG, "BActivityManager.startActivity failed for ${intent.component}: ${unwrapCauseMessage(err)}")
+            false
+        }
+
+        fun tryCoreStartActivity(): Boolean = runCatching {
             core.javaClass.getMethod(
                 "startActivity",
                 android.content.Intent::class.java,
@@ -740,21 +776,11 @@ object BlackBoxVirtualEngine {
             Log.w(TAG, "core.startActivity failed for ${intent.component}: ${unwrapCauseMessage(err)}")
             false
         }
-        if (started) return true
 
-        // Secondary fallback: invoke BActivityManager.get().startActivity(intent, userId)
-        return runCatching {
-            val bamCls = Class.forName("top.niunaijun.blackbox.fake.frameworks.BActivityManager")
-            val bam = bamCls.getMethod("get").invoke(null) ?: return@runCatching false
-            bamCls.getMethod(
-                "startActivity",
-                android.content.Intent::class.java,
-                Int::class.javaPrimitiveType
-            ).invoke(bam, intent, userId)
-            true
-        }.getOrElse { err ->
-            Log.w(TAG, "BActivityManager.startActivity failed for ${intent.component}: ${unwrapCauseMessage(err)}")
-            false
+        return if (tryDirectFirst) {
+            tryBActivityManager() || tryCoreStartActivity()
+        } else {
+            tryCoreStartActivity() || tryBActivityManager()
         }
     }
 

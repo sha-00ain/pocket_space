@@ -801,6 +801,8 @@ def patch_launcher_watchdog(engine_dir: Path) -> int:
     orig = path.read_text(encoding="utf-8", errors="ignore")
     print_context(path, orig, "onCreate", radius=14)
     print_context(path, orig, "launchAppAsync", radius=24)
+    print_context(path, orig, "Missing launch intent or package name", radius=14)
+    print_context(path, orig, "LauncherActivity.launch()", radius=14)
 
     if "_psLaunchWatchdog" in orig:
         print(f"SKIP: LauncherActivity watchdog already applied in {path}")
@@ -813,12 +815,12 @@ def patch_launcher_watchdog(engine_dir: Path) -> int:
 
     updated = orig[: brace_idx + 1] + LAUNCHER_WATCHDOG_FIELDS + orig[brace_idx + 1 :]
 
-    # Schedule 10s watchdog in onCreate()
+    # Schedule 20s watchdog in onCreate() so heavy cold starts (Play Store / Brave) do not abort prematurely
     updated, ok_create = inject_after_method_open_brace(
         updated,
         r"\b(?:protected|public)\s+void\s+onCreate\s*\([^)]*\)",
         "        _psLaunchHandler.removeCallbacks(_psLaunchWatchdog);\n"
-        "        _psLaunchHandler.postDelayed(_psLaunchWatchdog, 10000L);",
+        "        _psLaunchHandler.postDelayed(_psLaunchWatchdog, 20000L);",
     )
     if not ok_create:
         print(f"WARNING: Could not locate onCreate() in {path}; skipping watchdog patch.")
@@ -862,8 +864,62 @@ def patch_launcher_watchdog(engine_dir: Path) -> int:
             )
 
     path.write_text(updated, encoding="utf-8")
-    print(f"PATCHED LauncherActivity 10s watchdog in {path}")
+    print(f"PATCHED LauncherActivity 20s watchdog in {path}")
     return 1
+
+
+def patch_launcher_null_package(engine_dir: Path) -> int:
+    """Fix Brave / <activity-alias> immediate close: derive pkg from intent.getComponent() when getPackage() is null."""
+    path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/app/LauncherActivity.java"
+    if not path.exists():
+        print(f"NOTICE: LauncherActivity.java not found at {path}")
+        return 0
+    orig = path.read_text(encoding="utf-8", errors="ignore")
+    if "_psLauncherNullPkgFix" in orig:
+        print(f"SKIP: LauncherActivity null-package fix already applied in {path}")
+        return 0
+
+    pat = re.compile(r"([ \t]*)(final\s+)?String\s+([A-Za-z_]\w*)\s*=\s*([A-Za-z_]\w*)\.getPackage\s*\(\s*\)\s*;")
+    patches = 0
+
+    def repl(m: re.Match) -> str:
+        nonlocal patches
+        indent, final_kw, pkg_var, intent_var = m.group(1), (m.group(2) or ""), m.group(3), m.group(4)
+        patches += 1
+        return (
+            f"{indent}// _psLauncherNullPkgFix\n"
+            f"{indent}{final_kw}String {pkg_var} = ({intent_var} != null && {intent_var}.getPackage() != null && !{intent_var}.getPackage().isEmpty())\n"
+            f"{indent}    ? {intent_var}.getPackage()\n"
+            f"{indent}    : (({intent_var} != null && {intent_var}.getComponent() != null) ? {intent_var}.getComponent().getPackageName() : null);\n"
+            f"{indent}if ({intent_var} != null && ({intent_var}.getPackage() == null || {intent_var}.getPackage().isEmpty()) && {pkg_var} != null && !{pkg_var}.isEmpty()) {{\n"
+            f"{indent}    try {{ {intent_var}.setPackage({pkg_var}); }} catch (Throwable ignored) {{}}\n"
+            f"{indent}}}"
+        )
+
+    updated = pat.sub(repl, orig)
+    if patches == 0:
+        # Fallback: handle inline `intent.getPackage()` inside launch(Intent intent, int userId)
+        m_launch = re.search(
+            r"public\s+static\s+void\s+launch\s*\(\s*(?:final\s+)?Intent\s+([A-Za-z_]\w*)\s*,[^)]*\)\s*\{",
+            orig,
+        )
+        if m_launch:
+            iv = m_launch.group(1)
+            inject = (
+                f"\n        // _psLauncherNullPkgFix\n"
+                f"        if ({iv} != null && ({iv}.getPackage() == null || {iv}.getPackage().isEmpty()) && {iv}.getComponent() != null) {{\n"
+                f"            try {{ {iv}.setPackage({iv}.getComponent().getPackageName()); }} catch (Throwable ignored) {{}}\n"
+                f"        }}\n"
+            )
+            updated = orig[: m_launch.end()] + inject + orig[m_launch.end() :]
+            patches = 1
+
+    if patches > 0 and updated != orig:
+        path.write_text(updated, encoding="utf-8")
+        print(f"PATCHED LauncherActivity null-package derivation ({patches} site(s)) in {path}")
+    else:
+        print(f"NOTICE: Could not locate getPackage() in {path}; check context above.")
+    return patches
 
 
 def patch_bprocess_manager_null_bundle(engine_dir: Path) -> int:
@@ -1708,6 +1764,323 @@ def patch_connectivity_manager_proxy(engine_dir: Path) -> int:
     return total
 
 
+def build_safe_appops_helpers_java(h: dict) -> str:
+    """Return Java static helper methods that safely return MODE_ALLOWED matching exact interface return types."""
+    return f"""
+    private static Object _psCreateAllowedSyncNotedAppOp(Object[] _psArgs) {{
+        int _psOpCode = 0;
+        String _psPkg = null;
+        if (_psArgs != null) {{
+            if (_psArgs.length > 0 && _psArgs[0] instanceof Integer) {{
+                int _psRaw = (Integer) _psArgs[0];
+                if (_psRaw >= 0) {{
+                    _psOpCode = _psRaw;
+                }}
+            }}
+            for (Object _psArg : _psArgs) {{
+                if (_psArg instanceof String && !((String) _psArg).isEmpty()) {{
+                    _psPkg = (String) _psArg;
+                    break;
+                }}
+            }}
+        }}
+        try {{
+            Class<?> _psCls = Class.forName("android.app.SyncNotedAppOp");
+            Object _psObj = null;
+            for (java.lang.reflect.Constructor<?> _psC : _psCls.getDeclaredConstructors()) {{
+                Class<?>[] _psPt = _psC.getParameterTypes();
+                try {{
+                    _psC.setAccessible(true);
+                    if (_psPt.length == 2 && _psPt[0] == int.class && _psPt[1] == String.class) {{
+                        _psObj = _psC.newInstance(0, null);
+                        break;
+                    }}
+                    if (_psPt.length == 4 && _psPt[0] == int.class && _psPt[1] == int.class
+                            && _psPt[2] == String.class && _psPt[3] == String.class) {{
+                        _psObj = _psC.newInstance(0, _psOpCode, _psPkg, null);
+                        break;
+                    }}
+                    if (_psPt.length == 5 && _psPt[0] == int.class && _psPt[1] == int.class
+                            && _psPt[2] == String.class && _psPt[3] == String.class && _psPt[4] == int.class) {{
+                        _psObj = _psC.newInstance(0, _psOpCode, _psPkg, null, 0);
+                        break;
+                    }}
+                    if (_psPt.length == 4 && _psPt[0] == int.class && _psPt[1] == String.class
+                            && _psPt[2] == String.class && _psPt[3] == String.class) {{
+                        _psObj = _psC.newInstance(0, _psPkg, null, null);
+                        break;
+                    }}
+                }} catch (Throwable ignored) {{
+                }}
+            }}
+            if (_psObj == null) {{
+                android.os.Parcel _psP = android.os.Parcel.obtain();
+                try {{
+                    _psP.writeInt(0); // opMode = MODE_ALLOWED
+                    _psP.writeInt(_psOpCode);
+                    _psP.writeString(_psPkg);
+                    _psP.writeString(null);
+                    _psP.writeInt(0);
+                    _psP.setDataPosition(0);
+                    java.lang.reflect.Field _psCrF = _psCls.getField("CREATOR");
+                    @SuppressWarnings("unchecked")
+                    android.os.Parcelable.Creator<Object> _psCr =
+                        (android.os.Parcelable.Creator<Object>) _psCrF.get(null);
+                    if (_psCr != null) {{
+                        _psObj = _psCr.createFromParcel(_psP);
+                    }}
+                }} catch (Throwable ignored) {{
+                }} finally {{
+                    _psP.recycle();
+                }}
+            }}
+            if (_psObj != null) {{
+                try {{
+                    java.lang.reflect.Field _psModeF = _psCls.getDeclaredField("mOpMode");
+                    _psModeF.setAccessible(true);
+                    _psModeF.setInt(_psObj, 0);
+                }} catch (Throwable ignored) {{
+                }}
+            }}
+            return _psObj;
+        }} catch (Throwable ignored) {{
+            return null;
+        }}
+    }}
+
+    private static Object _psSafeAppOpAllowedResult(java.lang.reflect.Method _psMethod, Object[] _psArgs) {{
+        if (_psMethod == null) {{
+            return 0;
+        }}
+        Class<?> _psRet = _psMethod.getReturnType();
+        if (_psRet == Void.TYPE) {{
+            return null;
+        }}
+        if (_psRet == Integer.TYPE || _psRet == Integer.class) {{
+            return 0; // AppOpsManager.MODE_ALLOWED
+        }}
+        if (_psRet == Boolean.TYPE || _psRet == Boolean.class) {{
+            return Boolean.TRUE;
+        }}
+        if (_psRet == Long.TYPE || _psRet == Long.class) {{
+            return 0L;
+        }}
+        if ("android.app.SyncNotedAppOp".equals(_psRet.getName())) {{
+            return _psCreateAllowedSyncNotedAppOp(_psArgs);
+        }}
+        return null;
+    }}
+
+    private static final ThreadLocal<Boolean> _psInClsUidResolve = new ThreadLocal<>();
+
+    private static String[] _psResolveClsUidPackages(int _psUid) {{
+        if (_psUid <= 1000 || Boolean.TRUE.equals(_psInClsUidResolve.get())) {{
+            return null;
+        }}
+        _psInClsUidResolve.set(Boolean.TRUE);
+        try {{
+            String _psHostPkg = null;
+            String _psAppPkg = null;
+            int _psHostUid = -1;
+            int _psBUid = -1;
+            int _psUserId = 0;
+            try {{
+                _psHostPkg = {h['host_pkg_expr']};
+                _psAppPkg = {h['app_pkg_expr']};
+                _psHostUid = {h['host_uid_expr']};
+                _psBUid = {h['buid_expr']};
+                _psUserId = {h['user_id_expr']};
+            }} catch (Throwable ignored) {{
+            }}
+            if (_psAppPkg == null || _psAppPkg.isEmpty() || (_psHostPkg != null && _psHostPkg.equals(_psAppPkg))) {{
+                return null;
+            }}
+            try {{
+                Class<?> _psBpmCls = Class.forName("top.niunaijun.blackbox.fake.frameworks.BPackageManager");
+                Object _psBpm = _psBpmCls.getMethod("get").invoke(null);
+                if (_psBpm != null) {{
+                    Object _psVal = null;
+                    try {{
+                        _psVal = _psBpmCls.getMethod("getPackagesForUid", int.class).invoke(_psBpm, _psUid);
+                    }} catch (NoSuchMethodException ignored) {{
+                        try {{
+                            _psVal = _psBpmCls.getMethod("getPackagesForUid", int.class, int.class).invoke(_psBpm, _psUid, _psUserId);
+                        }} catch (Throwable ignored2) {{
+                        }}
+                    }}
+                    if (_psVal instanceof String[]) {{
+                        String[] _psArr = (String[]) _psVal;
+                        if (_psArr.length > 0 && !(_psHostPkg != null && _psArr.length == 1 && _psHostPkg.equals(_psArr[0]))) {{
+                            return _psArr;
+                        }}
+                    }}
+                    try {{
+                        Object _psListObj = _psBpmCls.getMethod("getInstalledApplications", int.class, int.class).invoke(_psBpm, 0, _psUserId);
+                        if (_psListObj instanceof java.util.List) {{
+                            java.util.List<String> _psMatched = new java.util.ArrayList<>();
+                            for (Object _psItem : (java.util.List<?>) _psListObj) {{
+                                if (_psItem instanceof android.content.pm.ApplicationInfo) {{
+                                    android.content.pm.ApplicationInfo _psAi = (android.content.pm.ApplicationInfo) _psItem;
+                                    if (_psAi.uid == _psUid && _psAi.packageName != null && (_psHostPkg == null || !_psHostPkg.equals(_psAi.packageName))) {{
+                                        _psMatched.add(_psAi.packageName);
+                                    }}
+                                }}
+                            }}
+                            if (!_psMatched.isEmpty()) {{
+                                return _psMatched.toArray(new String[0]);
+                            }}
+                        }}
+                    }} catch (Throwable ignored3) {{
+                    }}
+                }}
+            }} catch (Throwable ignored) {{
+            }}
+            if ((_psBUid > 0 && _psUid == _psBUid) || (_psHostUid > 0 && _psUid == _psHostUid) || _psUid == android.os.Process.myUid()) {{
+                return new String[]{{ _psAppPkg }};
+            }}
+            return null;
+        }} finally {{
+            _psInClsUidResolve.set(Boolean.FALSE);
+        }}
+    }}
+"""
+
+
+def patch_class_invocation_stub_appops(engine_dir: Path) -> int:
+    """Fix fatal ClassCastException (Integer -> SyncNotedAppOp) and checkPackage/UID leaks inside ClassInvocationStub."""
+    java_root = engine_dir / "Bcore/src/main/java"
+    if not java_root.exists():
+        return 0
+
+    h = detect_blackbox_helpers(engine_dir)
+    targets = set(java_root.rglob("ClassInvocationStub.java"))
+    for p in java_root.rglob("*.java"):
+        txt = p.read_text(encoding="utf-8", errors="ignore")
+        if "AppOps invoke: Bypassing system for" in txt:
+            targets.add(p)
+
+    total = 0
+    invoke_pat = re.compile(
+        r"\bpublic\s+(?:final\s+|synchronized\s+)*Object\s+invoke\s*\(\s*Object\s+([A-Za-z_]\w*)\s*,\s*(?:java\.lang\.reflect\.)?Method\s+([A-Za-z_]\w*)\s*,\s*Object\[\]\s+([A-Za-z_]\w*)\s*\)(?:\s*throws\s+[^{]+)?\s*\{"
+    )
+    ret_zero_pat = re.compile(
+        r"\breturn\s+(?:Integer\.valueOf\s*\(\s*0\s*\)|\(\s*Integer\s*\)\s*0|(?:android\.app\.)?AppOpsManager\.MODE_ALLOWED|0)\s*;"
+    )
+
+    for path in sorted(targets):
+        orig = path.read_text(encoding="utf-8", errors="ignore")
+        if "AppOps invoke:" in orig:
+            print_context(path, orig, "AppOps invoke:", radius=20)
+        if path.name == "ClassInvocationStub.java":
+            for needle in ("noteOperation", "checkOperation", "public Object invoke("):
+                if needle in orig:
+                    print_context(path, orig, needle, radius=16)
+
+        m_inv = invoke_pat.search(orig)
+        method_param = m_inv.group(2) if m_inv else "method"
+        args_param = m_inv.group(3) if m_inv else "args"
+
+        updated = orig
+        changed = False
+
+        # 1. Inject safe helpers once per target class
+        if "_psSafeAppOpAllowedResult" not in updated:
+            brace_idx = find_top_level_class_open_brace(updated)
+            if brace_idx == -1:
+                print(f"WARNING: Could not find top-level class brace in {path}; skipping ClassInvocationStub patch.")
+                continue
+            updated = updated[: brace_idx + 1] + build_safe_appops_helpers_java(h) + updated[brace_idx + 1 :]
+            changed = True
+
+        # 2. Rewrite raw `return 0;` / `return Integer.valueOf(0);` inside any `AppOps invoke:` region
+        if "AppOps invoke:" in updated and "_psSafeAppOpBypassReplaced" not in updated:
+            idx = 0
+            replaced_count = 0
+            while True:
+                hit = updated.find("AppOps invoke:", idx)
+                if hit == -1:
+                    break
+                win_end = min(len(updated), hit + 700)
+                window = updated[hit:win_end]
+                new_win, n = ret_zero_pat.subn(
+                    f"/* _psSafeAppOpBypassReplaced */ return _psSafeAppOpAllowedResult({method_param}, {args_param});",
+                    window,
+                )
+                if n > 0:
+                    updated = updated[:hit] + new_win + updated[win_end:]
+                    replaced_count += n
+                    idx = hit + len(new_win)
+                else:
+                    idx = hit + len("AppOps invoke:")
+            if replaced_count > 0:
+                changed = True
+                print(f"PATCHED {replaced_count} raw AppOps return(s) to _psSafeAppOpAllowedResult in {path}")
+
+        # 3. Install unbypassable top-of-invoke() guard for IAppOpsService (SyncNotedAppOp + checkPackage)
+        #    and IPackageManager (getPackagesForUid / getNameForUid / getPackageUid) in ClassInvocationStub
+        if path.name == "ClassInvocationStub.java" and "_psClsAppOpsUidGuard" not in updated:
+            m_inv2 = invoke_pat.search(updated)
+            if m_inv2:
+                m_p, a_p = m_inv2.group(2), m_inv2.group(3)
+                guard_code = f"""
+        // _psClsAppOpsUidGuard: fix SyncNotedAppOp ClassCastException, AppOps checkPackage, and virtual UID mapping
+        if ({m_p} != null && {m_p}.getDeclaringClass() != null) {{
+            String _psDeclCls = {m_p}.getDeclaringClass().getName();
+            String _psMName = {m_p}.getName();
+            if ("com.android.internal.app.IAppOpsService".equals(_psDeclCls)) {{
+                if ("checkPackage".equals(_psMName)
+                        || "noteOperation".equals(_psMName)
+                        || "noteProxyOperation".equals(_psMName)
+                        || "startOperation".equals(_psMName)
+                        || "finishOperation".equals(_psMName)
+                        || "checkOperation".equals(_psMName)
+                        || "checkOperationRaw".equals(_psMName)
+                        || "checkOperationNoThrow".equals(_psMName)
+                        || "unsafeCheckOp".equals(_psMName)
+                        || "unsafeCheckOpNoThrow".equals(_psMName)
+                        || "unsafeCheckOpRaw".equals(_psMName)
+                        || "unsafeCheckOpRawNoThrow".equals(_psMName)
+                        || "checkAudioOperation".equals(_psMName)
+                        || "checkAudioOperationNoThrow".equals(_psMName)) {{
+                    return _psSafeAppOpAllowedResult({m_p}, {a_p});
+                }}
+            }} else if ("android.content.pm.IPackageManager".equals(_psDeclCls)) {{
+                if (("getPackagesForUid".equals(_psMName) || "getNameForUid".equals(_psMName))
+                        && {a_p} != null && {a_p}.length > 0 && {a_p}[0] instanceof Integer) {{
+                    String[] _psVirtual = _psResolveClsUidPackages((Integer) {a_p}[0]);
+                    if (_psVirtual != null && _psVirtual.length > 0) {{
+                        return "getNameForUid".equals(_psMName) ? _psVirtual[0] : _psVirtual;
+                    }}
+                }} else if ("getPackageUid".equals(_psMName)
+                        && {a_p} != null && {a_p}.length > 0 && {a_p}[0] instanceof String) {{
+                    try {{
+                        String _psPkg = (String) {a_p}[0];
+                        String _psApp = {h['app_pkg_expr']};
+                        String _psHost = {h['host_pkg_expr']};
+                        int _psBUid = {h['buid_expr']};
+                        if (_psApp != null && _psApp.equals(_psPkg) && (_psHost == null || !_psHost.equals(_psPkg)) && _psBUid > 0) {{
+                            return _psBUid;
+                        }}
+                    }} catch (Throwable ignored) {{
+                    }}
+                }}
+            }}
+        }}
+"""
+                updated = updated[: m_inv2.end()] + guard_code + updated[m_inv2.end() :]
+                changed = True
+                print(f"PATCHED ClassInvocationStub.invoke() IAppOpsService + IPackageManager guard in {path}")
+            else:
+                print(f"WARNING: Could not match public Object invoke(...) in {path}")
+
+        if changed and updated != orig:
+            path.write_text(updated, encoding="utf-8")
+            total += 1
+
+    print(f"=== NewBlackbox ClassInvocationStub AppOps/UID patch summary: {total} file(s) patched ===")
+    return total
+
+
 def patch_app_ops_proxy(engine_dir: Path) -> int:
     """Fix Host Play Store & microG SecurityException: 'Package ... does not belong to <hostUid>' via AppOpsManager proxy."""
     java_root = engine_dir / "Bcore/src/main/java"
@@ -1732,54 +2105,40 @@ def patch_app_ops_proxy(engine_dir: Path) -> int:
         close_idx = orig.rfind("}")
         if close_idx == -1:
             continue
+        updated = orig
+        if "_psSafeAppOpAllowedResult" not in updated:
+            brace_idx = find_top_level_class_open_brace(updated)
+            if brace_idx != -1:
+                updated = updated[: brace_idx + 1] + build_safe_appops_helpers_java(h) + updated[brace_idx + 1 :]
+                close_idx = updated.rfind("}")
         invoke_patch = f"""
     // _psAppOpsSafetyPatch
     @Override
     public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) throws Throwable {{
         String _psMName = method != null ? method.getName() : "";
         Object[] _psArgs = args;
+        if ("checkPackage".equals(_psMName)) {{
+            return null;
+        }}
         if (_psArgs != null && _psArgs.length > 0 && (
-                "checkPackage".equals(_psMName) || "checkOperation".equals(_psMName)
+                "checkOperation".equals(_psMName)
                 || "checkOperationRaw".equals(_psMName) || "noteOperation".equals(_psMName)
                 || "noteProxyOperation".equals(_psMName) || "startOperation".equals(_psMName)
                 || "finishOperation".equals(_psMName) || "unsafeCheckOp".equals(_psMName)
                 || "unsafeCheckOpNoThrow".equals(_psMName) || "checkAudioOperation".equals(_psMName)
+                || "unsafeCheckOpRaw".equals(_psMName) || "unsafeCheckOpRawNoThrow".equals(_psMName)
+                || "checkOperationNoThrow".equals(_psMName) || "checkAudioOperationNoThrow".equals(_psMName)
         )) {{
-            _psArgs = _psArgs.clone();
-            String _psHostPkg = null;
-            String _psAppPkg = null;
-            int _psHostUid = -1;
-            int _psBUid = -1;
-            try {{
-                _psHostPkg = {h['host_pkg_expr']};
-                _psAppPkg = {h['app_pkg_expr']};
-                _psHostUid = {h['host_uid_expr']};
-                _psBUid = {h['buid_expr']};
-            }} catch (Throwable ignored) {{
-            }}
-            for (int _psI = 0; _psI < _psArgs.length; _psI++) {{
-                if (_psArgs[_psI] instanceof String && _psAppPkg != null && _psHostPkg != null && _psAppPkg.equals(_psArgs[_psI])) {{
-                    _psArgs[_psI] = _psHostPkg;
-                }} else if (_psArgs[_psI] instanceof Integer && _psBUid > 0 && _psHostUid > 0 && ((Integer) _psArgs[_psI]) == _psBUid) {{
-                    _psArgs[_psI] = _psHostUid;
-                }}
-            }}
+            return _psSafeAppOpAllowedResult(method, _psArgs);
         }}
         try {{
             return super.invoke(proxy, method, _psArgs);
         }} catch (SecurityException _psSec) {{
-            Class<?> _psRet = method != null ? method.getReturnType() : null;
-            if (_psRet == Void.TYPE) {{
-                return null;
-            }}
-            if (_psRet == Integer.TYPE || _psRet == Integer.class) {{
-                return 0; // AppOpsManager.MODE_ALLOWED
-            }}
-            throw _psSec;
+            return _psSafeAppOpAllowedResult(method, _psArgs);
         }}
     }}
 """
-        updated = orig[:close_idx] + invoke_patch + "\n" + orig[close_idx:]
+        updated = updated[:close_idx] + invoke_patch + "\n" + updated[close_idx:]
         path.write_text(updated, encoding="utf-8")
         total += 1
         print(f"PATCHED IAppOpsManagerProxy invoke() safety wrapper in {path}")
@@ -2209,6 +2568,9 @@ def log_diagnostic_sources(engine_dir: Path) -> None:
         (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/NativeCore.java", ["disableHiddenApi"]),
         (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/core/system/pm/BPackageManagerService.java", ["installPackageAsUserLocked", "install finish:"]),
         (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/frameworks/BActivityManager.java", ["Failed to start activity after 3 retries", "startActivity("]),
+        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/hook/ClassInvocationStub.java", ["AppOps invoke:", "public Object invoke("]),
+        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/service/IConnectivityManagerProxy.java", ["Creating fallback NetworkInfo", "public Object invoke("]),
+        (engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/service/IAppOpsManagerProxy.java", ["public Object invoke(", "noteOperation", "checkPackage"]),
     ]
     for p, needles in java_candidates:
         if not p.exists():
@@ -2234,9 +2596,11 @@ def main() -> int:
     patch_branding_strings(engine_dir)
     patch_java_hidden_fields(engine_dir)
     patch_launcher_watchdog(engine_dir)
+    patch_launcher_null_package(engine_dir)
     patch_bprocess_manager_null_bundle(engine_dir)
     patch_package_installer_proxy(engine_dir)
     patch_connectivity_manager_proxy(engine_dir)
+    patch_class_invocation_stub_appops(engine_dir)
     patch_app_ops_proxy(engine_dir)
     patch_uid_package_mapping(engine_dir)
     patch_fake_gms_signatures(engine_dir)
