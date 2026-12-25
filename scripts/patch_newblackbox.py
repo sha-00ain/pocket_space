@@ -1240,6 +1240,32 @@ def wrap_or_inject_proxy_method(
     return updated, "injected"
 
 
+def can_override_stub_invoke(java_root: Path, target_src: str) -> Tuple[bool, bool]:
+    """Return (stub_can_override, target_has_own_invoke) by inspecting ClassInvocationStub & BinderInvocationStub."""
+    stub_can_override = False
+    stub_final = False
+    invoke_sig_pat = re.compile(
+        r"\bObject\s+invoke\s*\(\s*Object\s+\w+\s*,\s*(?:java\.lang\.reflect\.)?Method\s+\w+\s*,\s*Object\[\]\s+\w+\s*\)"
+    )
+    final_invoke_pat = re.compile(
+        r"\bfinal\s+Object\s+invoke\s*\(\s*Object\s+\w+\s*,\s*(?:java\.lang\.reflect\.)?Method\s+\w+\s*,\s*Object\[\]\s+\w+\s*\)"
+    )
+    for sp in java_root.rglob("ClassInvocationStub.java"):
+        stext = mask_java_comments_and_strings(sp.read_text(encoding="utf-8", errors="ignore"))
+        if final_invoke_pat.search(stext):
+            stub_final = True
+        elif invoke_sig_pat.search(stext):
+            stub_can_override = True
+    for sp in java_root.rglob("BinderInvocationStub.java"):
+        stext = mask_java_comments_and_strings(sp.read_text(encoding="utf-8", errors="ignore"))
+        if final_invoke_pat.search(stext):
+            stub_final = True
+    if stub_final:
+        stub_can_override = False
+    has_own_invoke = bool(invoke_sig_pat.search(mask_java_comments_and_strings(target_src)))
+    return stub_can_override, has_own_invoke
+
+
 def patch_uid_package_mapping(engine_dir: Path) -> int:
     """Fix microG Gmail sign-in ANR: SecurityException UID [10001] != com.google.android.gms (seems to be host pkg)."""
     path = engine_dir / "Bcore/src/main/java/top/niunaijun/blackbox/fake/service/IPackageManagerProxy.java"
@@ -1267,44 +1293,85 @@ def patch_uid_package_mapping(engine_dir: Path) -> int:
     h = detect_blackbox_helpers(engine_dir)
     helper_name = "_psResolveVirtualPackagesForUid"
     helper_code = f"""
+    private static final ThreadLocal<Boolean> _psInUidResolve = new ThreadLocal<>();
+
     private static String[] {helper_name}(int uid) {{
-        String hostPkg = null;
-        String appPkg = null;
-        int hostUid = -1;
-        int bUid = -1;
-        try {{
-            hostPkg = {h['host_pkg_expr']};
-            appPkg = {h['app_pkg_expr']};
-            hostUid = {h['host_uid_expr']};
-            bUid = {h['buid_expr']};
-        }} catch (Throwable ignored) {{
+        if (Boolean.TRUE.equals(_psInUidResolve.get())) {{
+            return null;
         }}
-        // 1. Ask BPackageManager for virtual UID ownership first (via reflection for API compatibility)
+        _psInUidResolve.set(Boolean.TRUE);
         try {{
-            Class<?> bpmCls = Class.forName("top.niunaijun.blackbox.fake.frameworks.BPackageManager");
-            Object bpm = bpmCls.getMethod("get").invoke(null);
-            if (bpm != null) {{
-                java.lang.reflect.Method m = bpmCls.getMethod("getPackagesForUid", int.class);
-                Object val = m.invoke(bpm, uid);
-                if (val instanceof String[]) {{
-                    String[] arr = (String[]) val;
-                    if (arr.length > 0) {{
-                        boolean onlyHost = (hostPkg != null && arr.length == 1 && hostPkg.equals(arr[0]));
-                        if (!onlyHost) {{
-                            return arr;
+            String hostPkg = null;
+            String appPkg = null;
+            int hostUid = -1;
+            int bUid = -1;
+            int userId = 0;
+            try {{
+                hostPkg = {h['host_pkg_expr']};
+                appPkg = {h['app_pkg_expr']};
+                hostUid = {h['host_uid_expr']};
+                bUid = {h['buid_expr']};
+                userId = {h['user_id_expr']};
+            }} catch (Throwable ignored) {{
+            }}
+            // 1. Ask BPackageManager for virtual UID ownership first (try both 1-arg and 2-arg signatures)
+            try {{
+                Class<?> bpmCls = Class.forName("top.niunaijun.blackbox.fake.frameworks.BPackageManager");
+                Object bpm = bpmCls.getMethod("get").invoke(null);
+                if (bpm != null) {{
+                    Object val = null;
+                    try {{
+                        java.lang.reflect.Method m1 = bpmCls.getMethod("getPackagesForUid", int.class);
+                        val = m1.invoke(bpm, uid);
+                    }} catch (NoSuchMethodException ignored) {{
+                        try {{
+                            java.lang.reflect.Method m2 = bpmCls.getMethod("getPackagesForUid", int.class, int.class);
+                            val = m2.invoke(bpm, uid, userId);
+                        }} catch (Throwable ignored2) {{
                         }}
                     }}
+                    if (val instanceof String[]) {{
+                        String[] arr = (String[]) val;
+                        if (arr.length > 0) {{
+                            boolean onlyHost = (hostPkg != null && arr.length == 1 && hostPkg.equals(arr[0]));
+                            if (!onlyHost) {{
+                                return arr;
+                            }}
+                        }}
+                    }}
+                    // 1b. Scan installed virtual apps by uid when getPackagesForUid returns empty or hostPkg
+                    try {{
+                        java.lang.reflect.Method listM = bpmCls.getMethod("getInstalledApplications", int.class, int.class);
+                        Object listObj = listM.invoke(bpm, 0, userId);
+                        if (listObj instanceof java.util.List) {{
+                            java.util.List<String> matched = new java.util.ArrayList<>();
+                            for (Object item : (java.util.List<?>) listObj) {{
+                                if (item instanceof android.content.pm.ApplicationInfo) {{
+                                    android.content.pm.ApplicationInfo ai = (android.content.pm.ApplicationInfo) item;
+                                    if (ai.uid == uid && ai.packageName != null && (hostPkg == null || !hostPkg.equals(ai.packageName))) {{
+                                        matched.add(ai.packageName);
+                                    }}
+                                }}
+                            }}
+                            if (!matched.isEmpty()) {{
+                                return matched.toArray(new String[0]);
+                            }}
+                        }}
+                    }} catch (Throwable ignored3) {{
+                    }}
+                }}
+            }} catch (Throwable ignored) {{
+            }}
+            // 2. If running inside a virtual app and queried UID is this app's virtual/host UID, return appPkg
+            if (appPkg != null && !appPkg.isEmpty() && (hostPkg == null || !hostPkg.equals(appPkg))) {{
+                if ((bUid > 0 && uid == bUid) || (hostUid > 0 && uid == hostUid) || uid == android.os.Process.myUid()) {{
+                    return new String[]{{ appPkg }};
                 }}
             }}
-        }} catch (Throwable ignored) {{
+            return null;
+        }} finally {{
+            _psInUidResolve.set(Boolean.FALSE);
         }}
-        // 2. If running inside a virtual app and queried UID is this app's virtual/host UID, return appPkg
-        if (appPkg != null && !appPkg.isEmpty() && (hostPkg == null || !hostPkg.equals(appPkg))) {{
-            if ((bUid > 0 && uid == bUid) || (hostUid > 0 && uid == hostUid) || uid == android.os.Process.myUid()) {{
-                return new String[]{{ appPkg }};
-            }}
-        }}
-        return null;
     }}
 
     private static boolean _psOnlyHostPkg(Object result) {{
@@ -1466,10 +1533,259 @@ def patch_uid_package_mapping(engine_dir: Path) -> int:
     if st3 in {"wrapped", "injected"}:
         patches += 1
 
+    # Also install an unbypassable invoke() override on IPackageManagerProxy so @ProxyMethods({...})
+    # cannot skip getPackagesForUid / getNameForUid / getNameForUids / getPackageUid.
+    if "_psUidPkgInvokeIntercept" not in updated:
+        can_override_invoke, has_own_invoke = can_override_stub_invoke(
+            engine_dir / "Bcore/src/main/java", updated
+        )
+        if can_override_invoke and not has_own_invoke:
+            close_idx = updated.rfind("}")
+            if close_idx != -1:
+                invoke_override = f"""
+    // _psUidPkgInvokeIntercept
+    @Override
+    public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) throws Throwable {{
+        String _psMName = method != null ? method.getName() : "";
+        if (("getPackagesForUid".equals(_psMName) || "getNameForUid".equals(_psMName))
+                && args != null && args.length > 0 && args[0] instanceof Integer) {{
+            String[] _psVirtual = {helper_name}((Integer) args[0]);
+            if (_psVirtual != null && _psVirtual.length > 0) {{
+                return "getNameForUid".equals(_psMName) ? _psVirtual[0] : _psVirtual;
+            }}
+        }}
+        if ("getPackageUid".equals(_psMName) && args != null && args.length > 0 && args[0] instanceof String) {{
+            try {{
+                String _psPkg = (String) args[0];
+                String _psApp = {h['app_pkg_expr']};
+                String _psHost = {h['host_pkg_expr']};
+                int _psBUid = {h['buid_expr']};
+                if (_psApp != null && _psApp.equals(_psPkg) && (_psHost == null || !_psHost.equals(_psPkg)) && _psBUid > 0) {{
+                    return _psBUid;
+                }}
+            }} catch (Throwable ignored) {{
+            }}
+        }}
+        Object _psRes = super.invoke(proxy, method, args);
+        if ("getNameForUids".equals(_psMName) && _psRes instanceof String[] && args != null && args.length > 0 && args[0] instanceof int[]) {{
+            int[] _psUids = (int[]) args[0];
+            String[] _psNames = (String[]) _psRes;
+            int _psLen = Math.min(_psUids.length, _psNames.length);
+            for (int _psI = 0; _psI < _psLen; _psI++) {{
+                if (_psNames[_psI] == null || _psOnlyHostPkg(_psNames[_psI])) {{
+                    String[] _psVirtual = {helper_name}(_psUids[_psI]);
+                    if (_psVirtual != null && _psVirtual.length > 0) {{
+                        _psNames[_psI] = _psVirtual[0];
+                    }}
+                }}
+            }}
+            return _psNames;
+        }}
+        if (("getPackagesForUid".equals(_psMName) || "getNameForUid".equals(_psMName))
+                && (_psRes == null || _psOnlyHostPkg(_psRes) || (_psRes instanceof String[] && ((String[]) _psRes).length == 0))
+                && args != null && args.length > 0 && args[0] instanceof Integer) {{
+            String[] _psVirtual = {helper_name}((Integer) args[0]);
+            if (_psVirtual != null && _psVirtual.length > 0) {{
+                return "getNameForUid".equals(_psMName) ? _psVirtual[0] : _psVirtual;
+            }}
+        }}
+        return _psRes;
+    }}
+"""
+                updated = updated[:close_idx] + invoke_override + "\n" + updated[close_idx:]
+                patches += 1
+                print(f"UID patch invoke() override injected in {path}")
+        else:
+            print(f"NOTICE: Skipping invoke() override (can_override={can_override_invoke}, has_own={has_own_invoke}) in {path}")
+
     if patches > 0 and updated != orig:
         path.write_text(updated, encoding="utf-8")
     print(f"=== NewBlackbox UID/package mapping patch summary: {patches} hook(s) updated ===")
     return patches
+
+
+def patch_connectivity_manager_proxy(engine_dir: Path) -> int:
+    """Fix Host Play Store (Finsky) Cronet/HttpEngine SIGABRT & Chromium crashes on getNetworkInfoForUid SecurityException."""
+    java_root = engine_dir / "Bcore/src/main/java"
+    if not java_root.exists():
+        return 0
+    candidates = sorted(java_root.rglob("IConnectivityManagerProxy.java"))
+    if not candidates:
+        print("NOTICE: IConnectivityManagerProxy.java not found; skipping ConnectivityManager patch.")
+        return 0
+
+    h = detect_blackbox_helpers(engine_dir)
+    total = 0
+    for path in candidates:
+        orig = path.read_text(encoding="utf-8", errors="ignore")
+        if "_psConnSafetyPatch" in orig:
+            print(f"SKIP: _psConnSafetyPatch already applied in {path}")
+            continue
+        stub_can_override, has_own_invoke = can_override_stub_invoke(java_root, orig)
+        if not stub_can_override or has_own_invoke:
+            print(f"NOTICE: Using @ProxyMethod injection fallback for {path} (can_override={stub_can_override}, has_own={has_own_invoke})")
+            # Fallback to @ProxyMethod("getNetworkInfoForUid")
+            if "@ProxyMethod" in orig and "extends MethodHook" in orig:
+                wrapper_body = f"""            Object[] _psArgs = args != null ? args.clone() : null;
+            if (_psArgs != null && _psArgs.length >= 2 && _psArgs[1] instanceof Integer) {{
+                try {{
+                    _psArgs[1] = {h['host_uid_expr']};
+                }} catch (Throwable ignored) {{
+                }}
+            }}
+            try {{
+                return _psOrigHook(who, method, _psArgs);
+            }} catch (Throwable _psErr) {{
+                return null;
+            }}"""
+                standalone_body = f"""            Object[] _psArgs = args != null ? args.clone() : null;
+            if (_psArgs != null && _psArgs.length >= 2 && _psArgs[1] instanceof Integer) {{
+                try {{
+                    _psArgs[1] = {h['host_uid_expr']};
+                }} catch (Throwable ignored) {{
+                }}
+            }}
+            try {{
+                return method.invoke(who, _psArgs);
+            }} catch (Throwable _psErr) {{
+                return null;
+            }}"""
+                updated, st = wrap_or_inject_proxy_method(
+                    orig,
+                    method_name="getNetworkInfoForUid",
+                    class_name="_PsGetNetworkInfoForUid",
+                    wrapper_body=wrapper_body,
+                    standalone_body=standalone_body,
+                    marker="_psConnSafetyPatch",
+                )
+                if st in {"wrapped", "injected"}:
+                    path.write_text(updated, encoding="utf-8")
+                    total += 1
+                    print(f"PATCHED getNetworkInfoForUid ({st}) in {path}")
+            continue
+
+        close_idx = orig.rfind("}")
+        if close_idx == -1:
+            continue
+        invoke_patch = f"""
+    // _psConnSafetyPatch
+    @Override
+    public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) throws Throwable {{
+        String _psMName = method != null ? method.getName() : "";
+        if ("getNetworkInfoForUid".equals(_psMName) && args != null && args.length >= 2 && args[1] instanceof Integer) {{
+            Object[] _psArgs = args.clone();
+            try {{
+                _psArgs[1] = {h['host_uid_expr']};
+            }} catch (Throwable ignored) {{
+            }}
+            try {{
+                return super.invoke(proxy, method, _psArgs);
+            }} catch (Throwable _psErr) {{
+                return null;
+            }}
+        }}
+        try {{
+            return super.invoke(proxy, method, args);
+        }} catch (SecurityException _psSec) {{
+            if (_psMName.startsWith("getNetworkInfo") || "getActiveNetworkInfo".equals(_psMName)
+                    || "getNetworkCapabilities".equals(_psMName) || "getLinkProperties".equals(_psMName)
+                    || "getActiveNetwork".equals(_psMName)) {{
+                return null;
+            }}
+            if ("getAllNetworks".equals(_psMName)) {{
+                return new android.net.Network[0];
+            }}
+            throw _psSec;
+        }}
+    }}
+"""
+        updated = orig[:close_idx] + invoke_patch + "\n" + orig[close_idx:]
+        path.write_text(updated, encoding="utf-8")
+        total += 1
+        print(f"PATCHED IConnectivityManagerProxy invoke() safety wrapper in {path}")
+
+    print(f"=== NewBlackbox ConnectivityManager patch summary: {total} file(s) patched ===")
+    return total
+
+
+def patch_app_ops_proxy(engine_dir: Path) -> int:
+    """Fix Host Play Store & microG SecurityException: 'Package ... does not belong to <hostUid>' via AppOpsManager proxy."""
+    java_root = engine_dir / "Bcore/src/main/java"
+    if not java_root.exists():
+        return 0
+    candidates = sorted(java_root.rglob("IAppOpsManagerProxy.java"))
+    if not candidates:
+        print("NOTICE: IAppOpsManagerProxy.java not found; skipping AppOps patch.")
+        return 0
+
+    h = detect_blackbox_helpers(engine_dir)
+    total = 0
+    for path in candidates:
+        orig = path.read_text(encoding="utf-8", errors="ignore")
+        if "_psAppOpsSafetyPatch" in orig:
+            print(f"SKIP: _psAppOpsSafetyPatch already applied in {path}")
+            continue
+        stub_can_override, has_own_invoke = can_override_stub_invoke(java_root, orig)
+        if not stub_can_override or has_own_invoke:
+            print(f"NOTICE: Skipping AppOps invoke() override in {path} (can_override={stub_can_override}, has_own={has_own_invoke})")
+            continue
+        close_idx = orig.rfind("}")
+        if close_idx == -1:
+            continue
+        invoke_patch = f"""
+    // _psAppOpsSafetyPatch
+    @Override
+    public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) throws Throwable {{
+        String _psMName = method != null ? method.getName() : "";
+        Object[] _psArgs = args;
+        if (_psArgs != null && _psArgs.length > 0 && (
+                "checkPackage".equals(_psMName) || "checkOperation".equals(_psMName)
+                || "checkOperationRaw".equals(_psMName) || "noteOperation".equals(_psMName)
+                || "noteProxyOperation".equals(_psMName) || "startOperation".equals(_psMName)
+                || "finishOperation".equals(_psMName) || "unsafeCheckOp".equals(_psMName)
+                || "unsafeCheckOpNoThrow".equals(_psMName) || "checkAudioOperation".equals(_psMName)
+        )) {{
+            _psArgs = _psArgs.clone();
+            String _psHostPkg = null;
+            String _psAppPkg = null;
+            int _psHostUid = -1;
+            int _psBUid = -1;
+            try {{
+                _psHostPkg = {h['host_pkg_expr']};
+                _psAppPkg = {h['app_pkg_expr']};
+                _psHostUid = {h['host_uid_expr']};
+                _psBUid = {h['buid_expr']};
+            }} catch (Throwable ignored) {{
+            }}
+            for (int _psI = 0; _psI < _psArgs.length; _psI++) {{
+                if (_psArgs[_psI] instanceof String && _psAppPkg != null && _psHostPkg != null && _psAppPkg.equals(_psArgs[_psI])) {{
+                    _psArgs[_psI] = _psHostPkg;
+                }} else if (_psArgs[_psI] instanceof Integer && _psBUid > 0 && _psHostUid > 0 && ((Integer) _psArgs[_psI]) == _psBUid) {{
+                    _psArgs[_psI] = _psHostUid;
+                }}
+            }}
+        }}
+        try {{
+            return super.invoke(proxy, method, _psArgs);
+        }} catch (SecurityException _psSec) {{
+            Class<?> _psRet = method != null ? method.getReturnType() : null;
+            if (_psRet == Void.TYPE) {{
+                return null;
+            }}
+            if (_psRet == Integer.TYPE || _psRet == Integer.class) {{
+                return 0; // AppOpsManager.MODE_ALLOWED
+            }}
+            throw _psSec;
+        }}
+    }}
+"""
+        updated = orig[:close_idx] + invoke_patch + "\n" + orig[close_idx:]
+        path.write_text(updated, encoding="utf-8")
+        total += 1
+        print(f"PATCHED IAppOpsManagerProxy invoke() safety wrapper in {path}")
+
+    print(f"=== NewBlackbox AppOps patch summary: {total} file(s) patched ===")
+    return total
 
 
 def patch_fake_gms_signatures(engine_dir: Path) -> int:
@@ -1920,6 +2236,8 @@ def main() -> int:
     patch_launcher_watchdog(engine_dir)
     patch_bprocess_manager_null_bundle(engine_dir)
     patch_package_installer_proxy(engine_dir)
+    patch_connectivity_manager_proxy(engine_dir)
+    patch_app_ops_proxy(engine_dir)
     patch_uid_package_mapping(engine_dir)
     patch_fake_gms_signatures(engine_dir)
     patch_default_category_resolve(engine_dir)

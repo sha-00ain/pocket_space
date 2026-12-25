@@ -307,6 +307,7 @@ fun PocketSpaceApp(
                             onInstallAuroraStore = viewModel::installAuroraStoreForActiveSpace,
                             onInstallFDroid = viewModel::installFDroidForActiveSpace,
                             onInstallHostGms = viewModel::installHostGmsForActiveSpace,
+                            onUninstallMicroG = viewModel::uninstallMicroGForActiveSpace,
                             onUninstallGms = viewModel::uninstallGmsForActiveSpace,
                             onCancelTask = viewModel::cancelBusyTask,
                             onUninstallApp = viewModel::uninstallApp,

@@ -77,6 +77,7 @@ fun PlayStoreScreen(
     onInstallAuroraStore: () -> Unit,
     onInstallFDroid: () -> Unit,
     onInstallHostGms: () -> Unit,
+    onUninstallMicroG: () -> Unit,
     onUninstallGms: () -> Unit,
     onCancelTask: () -> Unit,
     onUninstallApp: (String) -> Unit,
@@ -366,9 +367,7 @@ fun PlayStoreScreen(
                             enabled = engineLinked && busyTaskLabel == null,
                             onInstall = onInstallMicroG,
                             onOpen = onOpenApp,
-                            onRemove = {
-                                if (microGInstalled) onUninstallApp("com.google.android.gms")
-                            }
+                            onRemove = onUninstallMicroG
                         )
                     }
 

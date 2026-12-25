@@ -34,6 +34,7 @@ object BlackBoxVirtualEngine {
 
     private val hiddenSystemStubPackages = setOf(
         "com.google.android.gsf",
+        "com.google.android.gsf.login",
         "com.google.android.configupdater",
         "com.google.android.onetimeinitializer",
         "com.google.android.partnersetup",
@@ -514,6 +515,7 @@ object BlackBoxVirtualEngine {
         val core = coreInstance()
             ?: return EngineResult.Unavailable(unavailableMessage("Cannot uninstall app."))
         return runCatching {
+            stopPackage(packageName, userId)
             core.javaClass.getMethod(
                 "uninstallPackageAsUser",
                 String::class.java,
@@ -526,6 +528,55 @@ object BlackBoxVirtualEngine {
             }
         }.getOrElse {
             EngineResult.Failure("Uninstall failed: ${unwrapCauseMessage(it)}")
+        }
+    }
+
+    /**
+     * Uninstalls a coordinated suite of packages (e.g. microG Services + Companion/FakeStore + GSF)
+     * in a single verified operation so no companion package stays behind.
+     */
+    fun uninstallPackageSuite(
+        label: String,
+        packages: List<String>,
+        userId: Int,
+        alsoUninstallGms: Boolean = false
+    ): EngineResult {
+        val core = coreInstance()
+            ?: return EngineResult.Unavailable(unavailableMessage("Cannot uninstall $label."))
+        return runCatching {
+            val installedBefore = listInstalledPackageNames(userId)
+            val targets = packages.distinct().filter { it in installedBefore || isInstalled(it, userId) }
+
+            repeat(2) { attempt ->
+                for (pkg in targets) {
+                    runCatching { stopPackage(pkg, userId) }
+                    runCatching {
+                        core.javaClass.getMethod(
+                            "uninstallPackageAsUser",
+                            String::class.java,
+                            Int::class.javaPrimitiveType
+                        ).invoke(core, pkg, userId)
+                    }
+                }
+                if (alsoUninstallGms) {
+                    runCatching {
+                        core.javaClass.getMethod("uninstallGms", Int::class.javaPrimitiveType)
+                            .invoke(core, userId)
+                    }
+                }
+                val stillPresent = packages.distinct().filter { verifyPackageRegistered(it, userId) }
+                if (stillPresent.isEmpty()) {
+                    return@runCatching EngineResult.Success("$label removed from Space #$userId")
+                }
+                if (attempt == 1) {
+                    return@runCatching EngineResult.Failure(
+                        "Could not fully remove $label (still registered: ${stillPresent.joinToString(", ")}). Try Settings → Virtual Engine → Restart Engine and remove again."
+                    )
+                }
+            }
+            EngineResult.Success("$label removed from Space #$userId")
+        }.getOrElse {
+            EngineResult.Failure("Failed to remove $label: ${unwrapCauseMessage(it)}")
         }
     }
 
@@ -577,13 +628,36 @@ object BlackBoxVirtualEngine {
                     }.getOrNull()
             }
             if (hostComp != null) {
-                val explicit = android.content.Intent(android.content.Intent.ACTION_MAIN)
-                    .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
-                    .setComponent(hostComp)
-                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
-                if (startVirtualActivity(core, explicit, userId)) {
-                    Log.i(TAG, "launchApp fallback #2 (host component ${hostComp.flattenToShortString()}) succeeded for $packageName")
-                    return@runCatching EngineResult.Success("Opening inside Space #$userId")
+                val aliasTargetComp = context?.let { ctx ->
+                    runCatching {
+                        val ai = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            ctx.packageManager.getActivityInfo(hostComp, PackageManager.ComponentInfoFlags.of(0))
+                        } else {
+                            @Suppress("DEPRECATION")
+                            ctx.packageManager.getActivityInfo(hostComp, 0)
+                        }
+                        ai.targetActivity?.takeIf { it.isNotBlank() }?.let {
+                            android.content.ComponentName(packageName, it)
+                        }
+                    }.getOrNull()
+                }
+                val candidates = listOfNotNull(aliasTargetComp, hostComp).distinct()
+                for (comp in candidates) {
+                    val explicit = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                        .addCategory(android.content.Intent.CATEGORY_LAUNCHER)
+                        .setComponent(comp)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (startVirtualActivity(core, explicit, userId)) {
+                        Log.i(TAG, "launchApp fallback #2 (host component ${comp.flattenToShortString()}) succeeded for $packageName")
+                        return@runCatching EngineResult.Success("Opening inside Space #$userId")
+                    }
+                    val bareExplicit = android.content.Intent(android.content.Intent.ACTION_MAIN)
+                        .setComponent(comp)
+                        .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (startVirtualActivity(core, bareExplicit, userId)) {
+                        Log.i(TAG, "launchApp fallback #2b (bare component ${comp.flattenToShortString()}) succeeded for $packageName")
+                        return@runCatching EngineResult.Success("Opening inside Space #$userId")
+                    }
                 }
             }
 

@@ -493,12 +493,30 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun uninstallGmsForActiveSpace() {
+        uninstallGoogleSuite(label = "Host Google Play / GMS")
+    }
+
+    fun uninstallMicroGForActiveSpace() {
+        uninstallGoogleSuite(label = "microG")
+    }
+
+    private fun uninstallGoogleSuite(label: String) {
         val space = _uiState.value.activeSpace
         if (_uiState.value.busyTaskLabel != null) return
         activeTaskJob = viewModelScope.launch {
-            _uiState.update { it.copy(busyTaskLabel = "Removing GMS from ${space.name}...") }
+            _uiState.update { it.copy(busyTaskLabel = "Removing $label from ${space.name}...") }
             val result = withContext(Dispatchers.IO) {
-                BlackBoxVirtualEngine.uninstallGms(space.userId)
+                BlackBoxVirtualEngine.uninstallPackageSuite(
+                    label = label,
+                    packages = listOf(
+                        "com.google.android.gms",
+                        "com.android.vending",
+                        "com.google.android.gsf",
+                        "com.google.android.gsf.login"
+                    ),
+                    userId = space.userId,
+                    alsoUninstallGms = true
+                )
             }
             _uiState.update {
                 it.copy(
@@ -507,7 +525,7 @@ class SpaceViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
             activeTaskJob = null
-            syncActiveSpaceApps()
+            syncActiveSpaceApps(force = true)
         }
     }
 
